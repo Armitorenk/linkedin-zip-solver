@@ -1,8 +1,9 @@
 """
-LinkedIn Zip Auto-Solver (v3.7)
+LinkedIn Zip Auto-Solver (v3.8)
 """
 
 import sys
+import os
 import time
 import warnings
 warnings.filterwarnings('ignore')
@@ -37,6 +38,21 @@ pyautogui.FAILSAFE = True
 # cells or the drag broke. This small non-zero value is a middle ground: fast,
 # but the browser's event loop still gets a chance to catch up.
 pyautogui.PAUSE = 0.02
+
+# Every Fast Solve / Manual Snip run overwrites these two images with what it
+# actually saw and decided. If detection misbehaves, open this folder - no
+# more guessing blind at thresholds without seeing the real capture.
+DEBUG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zip_debug")
+
+
+def _save_debug_image(name: str, image_bgr: np.ndarray) -> None:
+    """Best-effort debug dump. Never raises - a failed debug save must never
+    break the actual solve/draw pipeline."""
+    try:
+        os.makedirs(DEBUG_DIR, exist_ok=True)
+        cv2.imwrite(os.path.join(DEBUG_DIR, name), image_bgr)
+    except Exception:
+        pass
 
 
 # =====================================================================
@@ -201,91 +217,384 @@ def solve_zip(
 
 
 # =====================================================================
-# 1b. WALL DETECTION
+# 1b. GRID / WALL GEOMETRY DETECTION
 # =====================================================================
+def _smooth_1d(signal: np.ndarray, radius: int = 2) -> np.ndarray:
+    signal = np.asarray(signal, dtype=np.float32)
+    if radius <= 0 or signal.size < 3:
+        return signal.copy()
+    kernel = np.ones(radius * 2 + 1, dtype=np.float32)
+    kernel /= kernel.sum()
+    return np.convolve(signal, kernel, mode="same")
+
+
+def _find_projection_peaks(signal: np.ndarray, min_distance: int, threshold_ratio: float = 0.20) -> List[int]:
+    """Finds strong repeated grid-line peaks in a 1D edge projection."""
+    if signal is None or signal.size < 5:
+        return []
+
+    s = _smooth_1d(signal, 2)
+    baseline = float(np.percentile(s, 35))
+    high = float(np.max(s))
+    if high <= baseline + 1e-6:
+        return []
+
+    threshold = baseline + (high - baseline) * threshold_ratio
+    candidates: List[int] = []
+    for i in range(1, len(s) - 1):
+        if s[i] >= threshold and s[i] >= s[i - 1] and s[i] >= s[i + 1]:
+            candidates.append(i)
+
+    # Non-maximum suppression: keep one peak per physical grid line.
+    candidates.sort(key=lambda i: float(s[i]), reverse=True)
+    selected: List[int] = []
+    for i in candidates:
+        if all(abs(i - j) >= min_distance for j in selected):
+            selected.append(i)
+    selected.sort()
+
+    # NOTE: this used to unconditionally insert a fake peak at position 0 and
+    # at the last pixel, on the theory that the outer boundary is often
+    # clipped by the screenshot and its real peak can be weaker than internal
+    # lines. That was fine back when the fitter assumed the crop's edges
+    # *were* the board's edges - but now that the fitter (see
+    # `_match_grid_lines`) searches the whole plausible margin instead of
+    # assuming zero margin), an unconditional edge peak is often pure
+    # background (no real line there), and it actively confuses the fit by
+    # giving a wrong-N hypothesis a "free" extra line to latch onto right at
+    # the crop border. Only add a boundary point if there's real signal
+    # (above baseline) near that edge - otherwise leave it to the fitter to
+    # extrapolate the boundary from the interior lines' spacing.
+    edge_zone = max(2, min_distance // 2)
+    if not selected or selected[0] > min_distance:
+        if s[:edge_zone].max() > baseline + (high - baseline) * 0.35:
+            selected.insert(0, 0)
+    if not selected or selected[-1] < len(s) - 1 - min_distance:
+        if s[-edge_zone:].max() > baseline + (high - baseline) * 0.35:
+            selected.append(len(s) - 1)
+    return selected
+
+
+def _match_grid_lines(peaks: List[int], length: int, n: int) -> Tuple[float, Optional[np.ndarray], int]:
+    """Fits n+1 grid boundaries to detected projection peaks.
+
+    BUGFIX (v3.9): this used to assume `step = length / n` (i.e. that the
+    crop's raw width/height was *exactly* n cells, edge to edge) and then
+    force-pinned line 0 and line n to the crop's literal edges
+    (`expected[0] = 0.0`, `expected[-1] = length`) no matter what the data
+    said. Fast Solve's auto-detected crop almost never has pixel-perfect
+    zero margin around the real board, so that forced assumption alone was
+    enough to (a) make every n score badly -> "board not detected", (b) make
+    some *other* n accidentally score better -> wrong grid size chosen, and
+    (c) even when n came out correct, silently bake a wrong per-cell pitch
+    into every downstream coordinate -> grid drawn increasingly off toward
+    the far edge. All three reported symptoms trace back to this one
+    assumption.
+
+    Fix: estimate the cell pitch ("step") from the actual spacing between
+    detected peaks instead of the crop's raw dimensions, and search the
+    phase (offset of line 0) across the *whole* plausible margin instead of
+    only +-12% of one cell. Endpoints are only ever set from a real matched
+    peak - never force-clamped to the crop edge.
+    """
+    if len(peaks) < n + 1:
+        return -1.0, None, 0
+
+    p = np.asarray(sorted(set(peaks)), dtype=np.float32)
+    naive_step = float(length) / float(n)
+
+    # Data-driven pitch estimate: look at consecutive peak spacings that are
+    # plausibly "one cell wide" and take their median. This is what lets the
+    # fit tolerate a crop that isn't flush with the true board edges.
+    diffs = np.diff(p)
+    plausible = diffs[(diffs >= naive_step * 0.5) & (diffs <= naive_step * 1.5)]
+    step = float(np.median(plausible)) if plausible.size else naive_step
+    if step <= 0:
+        step = naive_step
+
+    # Search every offset that could place all n+1 lines inside
+    # [-0.3*step, length+0.3*step], not just offsets near zero. This covers
+    # the case where the real board sits with a margin inside the crop.
+    max_shift = max(0.0, float(length) - n * step)
+    phase_lo = -0.3 * step
+    phase_hi = max_shift + 0.3 * step
+    num_candidates = int(np.clip((phase_hi - phase_lo) / max(1.0, step * 0.08), 5, 80))
+    phase_candidates = np.linspace(phase_lo, phase_hi, num_candidates)
+
+    best_score = -1.0
+    best_lines = None
+    best_matched = 0
+
+    for phase in phase_candidates:
+        expected = np.arange(n + 1, dtype=np.float32) * step + phase
+        if expected[0] < -0.3 * step or expected[-1] > length + 0.3 * step:
+            continue
+
+        tolerance = max(3.0, step * 0.18)
+        residuals = []
+        matched = 0
+        used = set()
+        fitted = expected.copy()
+        for k, x in enumerate(expected):
+            distances = np.abs(p - x)
+            order = np.argsort(distances)
+            picked = None
+            for idx in order[: min(5, len(order))]:
+                if int(idx) in used:
+                    continue
+                if distances[idx] <= tolerance:
+                    picked = int(idx)
+                    break
+            if picked is not None:
+                used.add(picked)
+                residuals.append(float(distances[picked]))
+                fitted[k] = p[picked]
+                matched += 1
+
+        coverage = matched / float(n + 1)
+        if residuals:
+            mean_residual = float(np.mean(residuals)) / step
+        else:
+            mean_residual = 1.0
+
+        # Penalize extra detected peaks. This is what prevents a 4x4 estimate
+        # from winning on an 8x8 board simply because every other line matches.
+        extra_penalty = abs(len(peaks) - (n + 1)) / float(max(1, n + 1))
+        score = coverage * 3.0 - mean_residual * 1.5 - extra_penalty * 1.75
+
+        if matched >= n + 1 and score > best_score:
+            best_score = score
+            best_lines = np.clip(fitted, 0.0, float(length))
+            best_matched = matched
+
+    return best_score, best_lines, best_matched
+
+
+def detect_grid_geometry(board_bgr: np.ndarray, n: int) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Detects actual grid boundaries for a known N x N board."""
+    if board_bgr is None or board_bgr.size == 0 or n < 2:
+        return None
+
+    gray = cv2.cvtColor(board_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    h, w = gray.shape
+    if h < n * 7 or w < n * 7:
+        return None
+
+    gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+    gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+
+    # Grid lines run through almost the full board. Restricting the projection
+    # to the central 70% reduces influence from page borders and UI elements.
+    y0, y1 = int(h * 0.15), int(h * 0.85)
+    x0, x1 = int(w * 0.15), int(w * 0.85)
+    x_signal = np.mean(gx[y0:y1, :], axis=0)
+    y_signal = np.mean(gy[:, x0:x1], axis=1)
+
+    min_dist_x = max(4, int(round(w / n * 0.45)))
+    min_dist_y = max(4, int(round(h / n * 0.45)))
+    x_peaks = _find_projection_peaks(x_signal, min_dist_x, 0.16)
+    y_peaks = _find_projection_peaks(y_signal, min_dist_y, 0.16)
+
+    sx, xs, mx = _match_grid_lines(x_peaks, w, n)
+    sy, ys, my = _match_grid_lines(y_peaks, h, n)
+    if xs is None or ys is None or mx < n + 1 or my < n + 1:
+        return None
+
+    x_sizes = np.diff(xs)
+    y_sizes = np.diff(ys)
+    if np.min(x_sizes) <= 0 or np.min(y_sizes) <= 0:
+        return None
+    if np.max(x_sizes) / np.min(x_sizes) > 1.30:
+        return None
+    if np.max(y_sizes) / np.min(y_sizes) > 1.30:
+        return None
+
+    # A real grid should be strong on both axes, not just one.
+    if sx < 1.0 or sy < 1.0:
+        return None
+    return xs, ys
+
+
+def detect_grid_size(board_bgr: np.ndarray, min_n: int = 4, max_n: int = 12) -> Optional[int]:
+    """Infers N by counting repeated grid lines and rejecting divisor aliases."""
+    if board_bgr is None or board_bgr.size == 0:
+        return None
+
+    gray = cv2.cvtColor(board_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    h, w = gray.shape
+    if h < 100 or w < 100:
+        return None
+
+    gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+    gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+    y0, y1 = int(h * 0.15), int(h * 0.85)
+    x0, x1 = int(w * 0.15), int(w * 0.85)
+    x_signal = np.mean(gx[y0:y1, :], axis=0)
+    y_signal = np.mean(gy[:, x0:x1], axis=1)
+
+    candidates = []
+    for n in range(min_n, max_n + 1):
+        x_peaks = _find_projection_peaks(x_signal, max(4, int(w / n * 0.45)), 0.16)
+        y_peaks = _find_projection_peaks(y_signal, max(4, int(h / n * 0.45)), 0.16)
+        sx, xs, mx = _match_grid_lines(x_peaks, w, n)
+        sy, ys, my = _match_grid_lines(y_peaks, h, n)
+        if xs is None or ys is None:
+            continue
+        if mx < n + 1 or my < n + 1:
+            continue
+        score = sx + sy
+        candidates.append((score, n, len(x_peaks), len(y_peaks)))
+
+    if not candidates:
+        return None
+
+    candidates.sort(reverse=True)
+    best_score, best_n, xp, yp = candidates[0]
+    second = candidates[1][0] if len(candidates) > 1 else -999.0
+
+    # Require the winning N to explain nearly all detected grid lines. This
+    # specifically blocks 6x6/4x4 aliases on larger boards.
+    count_error = max(abs(xp - (best_n + 1)), abs(yp - (best_n + 1)))
+    if count_error > 2:
+        return None
+
+    # NOTE: this margin was tuned for the old length/n-based fitter. The new
+    # data-driven (peaks-based) fitter searches a much wider phase/step range,
+    # which legitimately produces closer scores between neighboring N guesses
+    # even for a clean image, so the old 0.55 margin rejected the correct N
+    # too often (looked identical to "board not detected"). Loosened alongside
+    # the fit fix; if size still comes out wrong on a real capture, check
+    # zip_debug/last_scan_grid.png to see the actual candidate scores/peaks.
+    if len(candidates) > 1 and best_score < second + 0.35:
+        return None
+
+    return int(best_n)
+
+
+def _cell_bounds(board_bgr: np.ndarray, rows: int, cols: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Returns detected cell boundaries with an equal-grid fallback."""
+    if rows == cols:
+        geometry = detect_grid_geometry(board_bgr, rows)
+        if geometry is not None:
+            return geometry
+
+    h, w = board_bgr.shape[:2]
+    return (
+        np.linspace(0, w, cols + 1, dtype=np.float32),
+        np.linspace(0, h, rows + 1, dtype=np.float32),
+    )
+
+
+def _edge_strength_score(board_bgr: np.ndarray, n: int) -> float:
+    """Compatibility score based on an actual matched grid geometry."""
+    geometry = detect_grid_geometry(board_bgr, n)
+    if geometry is None:
+        return -1.0
+    xs, ys = geometry
+    gray = cv2.cvtColor(board_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+    gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+    vals = []
+    for x in xs:
+        xi = int(round(x))
+        vals.append(float(np.mean(gx[:, max(0, xi - 2):min(gray.shape[1], xi + 3)])))
+    for y in ys:
+        yi = int(round(y))
+        vals.append(float(np.mean(gy[max(0, yi - 2):min(gray.shape[0], yi + 3), :])))
+    return float(np.mean(vals)) if vals else -1.0
+
 def detect_walls(
     board_bgr: np.ndarray,
     rows: int,
     cols: int,
-    darkness_thresh: int = 95,
-    min_run_ratio: float = 0.35,
+    darkness_thresh: int = 105,
+    min_run_ratio: float = 0.42,
 ) -> WallSet:
     """
-    Detects THICK black wall lines between cells. To avoid confusing them with
-    normal thin grid lines, a narrow strip is scanned along each edge and we
-    check whether that strip contains a long, unbroken dark band (a few stray
-    dark pixels -> grid line/shadow; a long dark band -> a wall).
+    Detects thick wall segments while ignoring ordinary thin grid lines.
 
-    The sampling strip width scales with cell size so this stays reliable for
-    both large (4x4-8x8) and small (9x9-12x12) cells, where a fixed pixel
-    width would be relatively too wide or too narrow.
-
-    NOTE: this is a visual heuristic; darkness_thresh / min_run_ratio may need
-    light calibration for LinkedIn's exact theme/contrast. Detected walls are
-    shown directly on the grid preview and can be toggled by clicking an edge
-    before solving.
+    The detector samples several pixels around each actual cell boundary and
+    requires a broad, consistently dark segment. Percentiles are used instead
+    of a single minimum pixel so isolated anti-aliased/dark pixels do not create
+    false walls.
     """
-    h, w = board_bgr.shape[:2]
-    if h == 0 or w == 0:
+    if board_bgr is None or board_bgr.size == 0:
         return set()
 
+    geometry = detect_grid_geometry(board_bgr, max(rows, cols))
+    if geometry is not None and rows == cols:
+        xs, ys = geometry
+    else:
+        h, w = board_bgr.shape[:2]
+        xs = np.linspace(0, w, cols + 1, dtype=np.float32)
+        ys = np.linspace(0, h, rows + 1, dtype=np.float32)
+
     gray = cv2.cvtColor(board_bgr, cv2.COLOR_BGR2GRAY)
-    cell_h = h / rows
-    cell_w = w / cols
     walls: WallSet = set()
+    h, w = gray.shape[:2]
 
-    # Scale the sampling band with cell size instead of a fixed pixel width,
-    # so small cells (10x10-12x12) get a proportionally narrower/appropriate band.
-    band = max(2, min(6, int(round(min(cell_w, cell_h) * 0.07))))
-
-    def longest_dark_run_ratio(strip: np.ndarray) -> float:
-        if strip.size == 0:
+    def dark_run_ratio(values: np.ndarray) -> float:
+        if values.size == 0:
             return 0.0
-        dark = strip < darkness_thresh
+        dark = values < darkness_thresh
         best = cur = 0
-        for v in dark:
-            if v:
+        for flag in dark:
+            if flag:
                 cur += 1
                 best = max(best, cur)
             else:
                 cur = 0
-        return best / len(strip)
+        return best / float(len(values))
 
-    # Vertical walls: between cell (r,c) and (r,c+1)
     for r in range(rows):
-        y0 = int((r + 0.2) * cell_h)
-        y1 = int((r + 0.8) * cell_h)
-        if y1 <= y0:
-            continue
+        ya = int(round(ys[r] + 0.18 * (ys[r + 1] - ys[r])))
+        yb = int(round(ys[r] + 0.82 * (ys[r + 1] - ys[r])))
+        ya = max(0, min(h - 1, ya))
+        yb = max(ya + 1, min(h, yb))
+
         for c in range(cols - 1):
-            x = int((c + 1) * cell_w)
-            x_lo, x_hi = max(0, x - band), min(w, x + band + 1)
-            if x_hi <= x_lo:
+            x = int(round(xs[c + 1]))
+            cell_w = max(1.0, xs[c + 1] - xs[c])
+            band = max(2, min(7, int(round(cell_w * 0.08))))
+            x0 = max(0, x - band)
+            x1 = min(w, x + band + 1)
+            if x1 <= x0:
                 continue
-            strip = gray[y0:y1, x_lo:x_hi].min(axis=1)
-            if longest_dark_run_ratio(strip) >= min_run_ratio:
+
+            region = gray[ya:yb, x0:x1]
+            # Percentile across the narrow band suppresses isolated dark pixels.
+            profile = np.percentile(region, 30, axis=1)
+            ratio = dark_run_ratio(profile)
+            mean_dark = float(np.mean(profile < darkness_thresh))
+            if ratio >= min_run_ratio and mean_dark >= 0.55:
                 walls.add(make_edge(r, c, r, c + 1))
 
-    # Horizontal walls: between cell (r,c) and (r+1,c)
     for c in range(cols):
-        x0 = int((c + 0.2) * cell_w)
-        x1 = int((c + 0.8) * cell_w)
-        if x1 <= x0:
-            continue
+        xa = int(round(xs[c] + 0.18 * (xs[c + 1] - xs[c])))
+        xb = int(round(xs[c] + 0.82 * (xs[c + 1] - xs[c])))
+        xa = max(0, min(w - 1, xa))
+        xb = max(xa + 1, min(w, xb))
+
         for r in range(rows - 1):
-            y = int((r + 1) * cell_h)
-            y_lo, y_hi = max(0, y - band), min(h, y + band + 1)
-            if y_hi <= y_lo:
+            y = int(round(ys[r + 1]))
+            cell_h = max(1.0, ys[r + 1] - ys[r])
+            band = max(2, min(7, int(round(cell_h * 0.08))))
+            y0 = max(0, y - band)
+            y1 = min(h, y + band + 1)
+            if y1 <= y0:
                 continue
-            strip = gray[y_lo:y_hi, x0:x1].min(axis=0)
-            if longest_dark_run_ratio(strip) >= min_run_ratio:
+
+            region = gray[y0:y1, xa:xb]
+            profile = np.percentile(region, 30, axis=0)
+            ratio = dark_run_ratio(profile)
+            mean_dark = float(np.mean(profile < darkness_thresh))
+            if ratio >= min_run_ratio and mean_dark >= 0.55:
                 walls.add(make_edge(r, c, r + 1, c))
 
     return walls
 
 
 def format_walls(walls: WallSet) -> str:
-    """Formats a wall set as 'r1,c1-r2,c2' lines (useful for exporting/debugging)."""
     lines = []
     for edge in walls:
         (r1, c1), (r2, c2) = sorted(edge)
@@ -295,7 +604,6 @@ def format_walls(walls: WallSet) -> str:
 
 
 def parse_walls(text: str) -> WallSet:
-    """Parses 'r1,c1-r2,c2' formatted lines back into a wall set. Skips malformed lines."""
     walls: WallSet = set()
     for line in text.splitlines():
         line = line.strip()
@@ -314,156 +622,291 @@ def parse_walls(text: str) -> WallSet:
 # =====================================================================
 # 2. AUTOMATIC BOARD LOCATOR & ENHANCED OCR
 # =====================================================================
-def auto_detect_board(screen_bgr: np.ndarray) -> Optional[Tuple[int, int, int, int]]:
-    """Detects the square game board contour on screen."""
+def _board_candidate_score(crop: np.ndarray) -> float:
+    """Scores a square crop by regular grid evidence across supported sizes."""
+    if crop is None or crop.size == 0:
+        return -1.0
+    h, w = crop.shape[:2]
+    if min(h, w) < 120:
+        return -1.0
+
+    aspect = min(w, h) / max(w, h)
+    # Hard-rejecting anything below 0.94 threw out real boards whenever the
+    # dilated contour fused in a sliver of neighboring UI (e.g. the "Hard
+    # NxN" pill above the grid), which skews height vs width by more than
+    # that. Only reject clearly non-square regions here; the aspect factor
+    # in the final score below still penalizes imperfect squares.
+    if aspect < 0.80:
+        return -1.0
+
+    detected_n = detect_grid_size(crop, 4, 12)
+    if detected_n is None:
+        return -1.0
+
+    geometry = detect_grid_geometry(crop, detected_n)
+    if geometry is None:
+        return -1.0
+
+    xs, ys = geometry
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+    gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+    edge_values = []
+    for x in xs:
+        xi = int(round(x))
+        edge_values.append(float(np.mean(gx[:, max(0, xi - 2):min(w, xi + 3)])))
+    for y in ys:
+        yi = int(round(y))
+        edge_values.append(float(np.mean(gy[max(0, yi - 2):min(h, yi + 3), :])))
+
+    if not edge_values:
+        return -1.0
+
+    # Penalize very small boards and reward square/aspect consistency.
+    edge_score = float(np.mean(edge_values))
+    size_score = min(1.0, (min(w, h) / 260.0))
+    return edge_score * (0.45 + 0.55 * aspect) * (0.70 + 0.30 * size_score)
+
+
+def auto_detect_board(screen_bgr: np.ndarray, collect_debug: bool = False):
+    """
+    Finds the most grid-like square region instead of simply taking the largest
+    square contour on screen. This avoids selecting unrelated cards, panels or
+    other square UI elements on LinkedIn.
+
+    BUGFIX (v3.9): a puzzle board made of adjacent colored regions (no single
+    solid outer border) produces dozens of tiny, disconnected contours
+    instead of one board-shaped contour - `findContours` alone then has
+    nothing that passes the square/area filters, and "no board found" is the
+    result almost every time regardless of thresholds. Before looking for
+    contours, nearby edge fragments are now morphologically dilated together
+    so the whole board's internal seams (cell borders, digit outlines, color
+    region boundaries) fuse into one connected blob whose bounding box is the
+    board. Tried at a few kernel sizes since the on-screen cell size (and
+    therefore the right amount of "fusing") varies with board size/zoom.
+
+    If collect_debug is True, returns (board_box_or_None, debug_candidates)
+    where debug_candidates is every (x, y, w, h, score) considered, so a
+    caller can visualize what almost matched even when nothing won.
+    """
     try:
         gray = cv2.cvtColor(screen_bgr, cv2.COLOR_BGR2GRAY)
         blurred = cv2.GaussianBlur(gray, (5, 5), 0)
         thresh = cv2.adaptiveThreshold(
-            blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 11, 2
+            blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY_INV, 15, 3
         )
 
-        contours, _ = cv2.findContours(thresh, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
-        candidates = []
+        screen_h, screen_w = gray.shape[:2]
+        candidates: List[Tuple[int, int, int, int, float]] = []
+        seen_boxes = set()
 
-        for cnt in contours:
-            x, y, w, h = cv2.boundingRect(cnt)
-            if h == 0:
-                continue
-            aspect_ratio = w / float(h)
-            area = w * h
+        for kernel_size in (1, 15, 25, 40):
+            if kernel_size > 1:
+                kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kernel_size, kernel_size))
+                merged = cv2.dilate(thresh, kernel, iterations=1)
+            else:
+                merged = thresh
 
-            if 0.85 <= aspect_ratio <= 1.15 and 20000 <= area <= 1500000:
-                candidates.append((x, y, w, h, area))
+            contours, _ = cv2.findContours(merged, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
 
-        if not candidates:
-            return None
+            for cnt in contours:
+                x, y, w, h = cv2.boundingRect(cnt)
+                if h < 100 or w < 100:
+                    continue
+                area = w * h
+                if area < 10000 or area > screen_w * screen_h * 0.70:
+                    continue
+                aspect = w / float(h)
+                if not (0.80 <= aspect <= 1.25):
+                    continue
 
-        candidates.sort(key=lambda item: item[4], reverse=True)
-        best = candidates[0]
-        return int(best[0]), int(best[1]), int(best[2]), int(best[3])
+                # A dilated contour's box is inflated by roughly kernel_size/2
+                # on each side beyond the real edges - shrink back so the
+                # crop isn't needlessly oversized (the geometry fitter tolerates
+                # a real margin fine, but there's no reason to hand it more
+                # slack than necessary).
+                shrink = kernel_size // 2
+                x2, y2 = x + shrink, y + shrink
+                w2, h2 = max(100, w - 2 * shrink), max(100, h - 2 * shrink)
+
+                pad = max(4, int(min(w2, h2) * 0.03))
+                x0 = max(0, x2 - pad)
+                y0 = max(0, y2 - pad)
+                x1 = min(screen_w, x2 + w2 + pad)
+                y1 = min(screen_h, y2 + h2 + pad)
+
+                key = (x0 // 8, y0 // 8, x1 // 8, y1 // 8)
+                if key in seen_boxes:
+                    continue
+                seen_boxes.add(key)
+
+                crop = screen_bgr[y0:y1, x0:x1]
+                score = _board_candidate_score(crop)
+                candidates.append((x0, y0, x1 - x0, y1 - y0, score))
+
+        passing = [c for c in candidates if c[4] >= 0]
+
+        if not passing:
+            return (None, candidates) if collect_debug else None
+
+        # Prefer grid evidence first, area second. The previous version always
+        # chose the largest square, which was the main source of false board picks.
+        passing.sort(key=lambda item: (item[4], item[2] * item[3]), reverse=True)
+        x, y, w, h, _ = passing[0]
+
+        # Make the returned rectangle square around its center.
+        side = min(w, h)
+        cx = x + w / 2.0
+        cy = y + h / 2.0
+        x = int(round(cx - side / 2.0))
+        y = int(round(cy - side / 2.0))
+        x = max(0, min(screen_w - side, x))
+        y = max(0, min(screen_h - side, y))
+        result = (int(x), int(y), int(side), int(side))
+        return (result, candidates) if collect_debug else result
     except Exception:
-        return None
+        return (None, []) if collect_debug else None
 
 
-def _dominant_period(profile: np.ndarray) -> Optional[float]:
-    """Finds the dominant periodicity (in pixels) of a 1D signal (row/col edge profile) via autocorrelation."""
-    profile = profile.astype(np.float64)
-    profile = profile - profile.mean()
-    if profile.size < 10 or np.allclose(profile, 0):
-        return None
-    corr = np.correlate(profile, profile, mode="full")
-    corr = corr[len(corr) // 2:]
-    min_lag = max(4, len(profile) // 50)
-    if len(corr) <= min_lag + 2:
-        return None
-    segment = corr[min_lag:]
-    if segment.size == 0:
-        return None
-    peak_idx = int(np.argmax(segment)) + min_lag
-    return float(peak_idx) if peak_idx > 0 else None
+def _cell_bounds(board_bgr: np.ndarray, rows: int, cols: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Returns actual x/y cell boundaries, with a safe equal-grid fallback."""
+    if rows == cols:
+        geometry = detect_grid_geometry(board_bgr, rows)
+        if geometry is not None:
+            return geometry
 
-
-def detect_grid_size(board_bgr: np.ndarray, min_n: int = 4, max_n: int = 12) -> Optional[int]:
-    """
-    Estimates the N x N board size from the pixel period of the regular grid
-    lines (row and column profiles are estimated independently, since Zip
-    boards are square).
-
-    IMPORTANT (v3.7): row and column estimates must agree (within 1) before
-    we trust the result. Earlier versions used either estimate independently,
-    which worked fine up to about 8x8 but became unreliable for 9x9-12x12
-    (thinner grid lines -> the autocorrelation peak is easier to confuse with
-    noise/digit strokes on ONE axis). Requiring agreement between both axes
-    means a bad single-axis read no longer silently overrides the correct
-    manual/current grid size -- it now falls back to None (keep current size)
-    instead of guessing wrong.
-    """
-    gray = cv2.cvtColor(board_bgr, cv2.COLOR_BGR2GRAY).astype(np.float64)
-    h, w = gray.shape
-    if h < 40 or w < 40:
-        return None
-
-    col_profile = np.abs(np.diff(gray, axis=1)).sum(axis=0)
-    row_profile = np.abs(np.diff(gray, axis=0)).sum(axis=1)
-
-    period_x = _dominant_period(col_profile)
-    period_y = _dominant_period(row_profile)
-
-    n_x = round(w / period_x) if period_x and period_x > 3 else None
-    n_y = round(h / period_y) if period_y and period_y > 3 else None
-
-    n_x = n_x if (n_x and min_n <= n_x <= max_n) else None
-    n_y = n_y if (n_y and min_n <= n_y <= max_n) else None
-
-    if n_x and n_y:
-        if abs(n_x - n_y) <= 1:
-            return n_x if n_x == n_y else round((n_x + n_y) / 2)
-        return None  # axes disagree -> don't guess, keep the current/manual size
-    if n_x and not n_y:
-        return n_x
-    if n_y and not n_x:
-        return n_y
-    return None
-
-
-def find_nonblank_cells(board_bgr: np.ndarray, rows: int, cols: int, std_thresh: float = 14.0) -> Set[Tuple[int, int]]:
-    """
-    Flags a cell as 'non-blank' if its inner region has enough contrast/variance
-    (likely containing a digit/circle). Does not run OCR -- this is a cheap
-    pre-filter used to decide which cells deserve a targeted second-pass OCR
-    (extract_cell_digit) after the fast single-pass whole-board OCR.
-    """
     h, w = board_bgr.shape[:2]
-    if h == 0 or w == 0:
+    return (
+        np.linspace(0, w, cols + 1, dtype=np.float32),
+        np.linspace(0, h, rows + 1, dtype=np.float32),
+    )
+
+
+def _wall_sides(
+    walls: Optional[WallSet], r: int, c: int, rows: int, cols: int
+) -> Tuple[bool, bool, bool, bool]:
+    """Which of a cell's 4 sides (top, bottom, left, right) have a detected wall."""
+    if not walls:
+        return (False, False, False, False)
+    top = r > 0 and has_wall(walls, r, c, r - 1, c)
+    bottom = r < rows - 1 and has_wall(walls, r, c, r + 1, c)
+    left = c > 0 and has_wall(walls, r, c, r, c - 1)
+    right = c < cols - 1 and has_wall(walls, r, c, r, c + 1)
+    return (top, bottom, left, right)
+
+
+def find_nonblank_cells(
+    board_bgr: np.ndarray,
+    rows: int,
+    cols: int,
+    std_thresh: float = 12.0,
+    walls: Optional[WallSet] = None,
+) -> Set[Tuple[int, int]]:
+    """Flags cells that contain enough interior visual activity to merit OCR.
+
+    On a walled cell, a thin wall stroke (especially at an L-corner, where two
+    segments meet and the corner blob is thicker/longer than a straight run)
+    can intrude past the standard margin and get mistaken for digit content -
+    the wall reads as high-variance "activity" just like a digit would. Cells
+    with a wall on a given side get extra margin cut from that side before
+    the variance check, so the wall itself is excluded from consideration.
+    """
+    if board_bgr is None or board_bgr.size == 0:
         return set()
+
     gray = cv2.cvtColor(board_bgr, cv2.COLOR_BGR2GRAY)
-    cell_h = h / rows
-    cell_w = w / cols
+    xs, ys = _cell_bounds(board_bgr, rows, cols)
     result: Set[Tuple[int, int]] = set()
 
     for r in range(rows):
-        y0, y1 = int(r * cell_h), int((r + 1) * cell_h)
+        y0, y1 = int(round(ys[r])), int(round(ys[r + 1]))
         for c in range(cols):
-            x0, x1 = int(c * cell_w), int((c + 1) * cell_w)
-            mh, mw = max(1, int((y1 - y0) * 0.18)), max(1, int((x1 - x0) * 0.18))
-            inner = gray[y0 + mh:y1 - mh, x0 + mw:x1 - mw]
+            x0, x1 = int(round(xs[c])), int(round(xs[c + 1]))
+            top, bottom, left, right = _wall_sides(walls, r, c, rows, cols)
+            mh = max(2, int((y1 - y0) * (0.34 if (top or bottom) else 0.22)))
+            mw = max(2, int((x1 - x0) * (0.34 if (left or right) else 0.22)))
+            iy0 = y0 + mh if top else y0 + min(mh, int((y1 - y0) * 0.22))
+            iy1 = y1 - mh if bottom else y1 - min(mh, int((y1 - y0) * 0.22))
+            ix0 = x0 + mw if left else x0 + min(mw, int((x1 - x0) * 0.22))
+            ix1 = x1 - mw if right else x1 - min(mw, int((x1 - x0) * 0.22))
+            if iy1 - iy0 < 4 or ix1 - ix0 < 4:
+                continue
+            inner = gray[min(iy1, iy0):max(iy0, iy1), min(ix1, ix0):max(ix0, ix1)]
             if inner.size == 0:
                 continue
-            if inner.std() >= std_thresh:
+            if float(inner.std()) >= std_thresh:
                 result.add((r, c))
 
     return result
 
 
-def extract_all_digits(board_bgr: np.ndarray, rows: int, cols: int, reader) -> Dict[Tuple[int, int], int]:
-    """
-    SPEED FIX: previously every cell was OCR'd separately with 3 variants each
-    (e.g. 9x9 = 81 cells x 3 = 243 calls). Instead, the whole board is passed
-    through OCR in ONE call; each detected digit is assigned to the nearest
-    cell by its center coordinate. This cuts OCR time by an order of magnitude.
+def _nearest_cell_from_point(
+    cx: float,
+    cy: float,
+    xs: np.ndarray,
+    ys: np.ndarray,
+) -> Optional[Tuple[int, int]]:
+    rows = len(ys) - 1
+    cols = len(xs) - 1
+    c = int(np.searchsorted(xs, cx, side="right") - 1)
+    r = int(np.searchsorted(ys, cy, side="right") - 1)
 
-    The upscale factor is adaptive: smaller cells (10x10-12x12 boards squeeze
-    more, smaller cells into the same physical area) get a higher zoom factor
-    so digit strokes stay legible to the OCR engine -- this is part of what
-    was going wrong above 8x8.
+    # Usually the bbox center is inside a cell. Near a boundary, use the center
+    # distance so a few pixels of OCR drift cannot move a digit arbitrarily far.
+    c_candidates = range(max(0, c - 1), min(cols, c + 2))
+    r_candidates = range(max(0, r - 1), min(rows, r + 2))
+    best = None
+    best_d = float("inf")
+    for rr in r_candidates:
+        cell_cy = (float(ys[rr]) + float(ys[rr + 1])) * 0.5
+        for cc in c_candidates:
+            cell_cx = (float(xs[cc]) + float(xs[cc + 1])) * 0.5
+            dx = cx - cell_cx
+            dy = cy - cell_cy
+            d = dx * dx + dy * dy
+            if d < best_d:
+                best_d = d
+                best = (rr, cc)
+    return best
+
+
+def extract_all_digits(
+    board_bgr: np.ndarray,
+    rows: int,
+    cols: int,
+    reader,
+) -> Dict[Tuple[int, int], int]:
     """
-    h, w = board_bgr.shape[:2]
-    if h == 0 or w == 0:
+    Whole-board OCR with geometry-aware cell assignment.
+
+    Digit centers are assigned to the nearest actual cell center, not by integer
+    division with a theoretical equal cell width/height.
+    """
+    if board_bgr is None or board_bgr.size == 0:
         return {}
-    cell_h = h / rows
-    cell_w = w / cols
+
+    h, w = board_bgr.shape[:2]
+    xs, ys = _cell_bounds(board_bgr, rows, cols)
+    cell_w = w / float(cols)
+    cell_h = h / float(rows)
 
     gray = cv2.cvtColor(board_bgr, cv2.COLOR_BGR2GRAY)
-
-    # Adaptive zoom: aim for an effective cell render size of ~110px so digits
-    # stay legible regardless of how small the actual on-screen cells are.
-    min_cell_dim = max(1.0, min(cell_w, cell_h))
-    scale = float(np.clip(110.0 / min_cell_dim, 2.0, 4.5))
+    min_cell_dim = max(1.0, min(w / cols, h / rows))
+    scale = float(np.clip(120.0 / min_cell_dim, 2.2, 5.0))
     big = cv2.resize(gray, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
 
     try:
-        results = reader.readtext(big, allowlist="0123456789", detail=1, paragraph=False)
+        results = reader.readtext(
+            big,
+            allowlist="0123456789",
+            detail=1,
+            paragraph=False,
+            text_threshold=0.35,
+            low_text=0.20,
+            link_threshold=0.20,
+            mag_ratio=1.0,
+        )
     except Exception:
         return {}
 
@@ -472,68 +915,100 @@ def extract_all_digits(board_bgr: np.ndarray, rows: int, cols: int, reader) -> D
 
     for bbox, text, conf in results:
         raw_text = "".join(filter(str.isdigit, str(text))).strip()
-        if not raw_text or conf < 0.35:
+        if not raw_text:
             continue
-        val = int(raw_text)
-        if not (1 <= val <= rows * cols):
+        try:
+            val = int(raw_text)
+        except ValueError:
+            continue
+        if conf < 0.40 or not (1 <= val <= rows * cols):
             continue
 
-        xs = [p[0] for p in bbox]
-        ys = [p[1] for p in bbox]
-        cx = (sum(xs) / len(xs)) / scale
-        cy = (sum(ys) / len(ys)) / scale
-        c = min(cols - 1, max(0, int(cx // cell_w)))
-        r = min(rows - 1, max(0, int(cy // cell_h)))
+        xs_box = [float(p[0]) for p in bbox]
+        ys_box = [float(p[1]) for p in bbox]
+        cx = sum(xs_box) / len(xs_box) / scale
+        cy = sum(ys_box) / len(ys_box) / scale
 
-        # If multiple detections land in the same cell, keep the most confident one
-        if (r, c) not in best_conf or conf > best_conf[(r, c)]:
-            best_conf[(r, c)] = conf
-            digits[(r, c)] = val
+        # A wall stroke (nothing to do with a digit) can get read as "1" by
+        # a general text detector, since a lone straight line is visually
+        # close enough to that glyph. Real printed digits sit comfortably
+        # inside a cell with margin on all sides; a wall segment spans most
+        # of one dimension of the cell while staying very thin on the other.
+        # Reject detections shaped like a wall stroke rather than a digit.
+        bbox_w = (max(xs_box) - min(xs_box)) / scale
+        bbox_h = (max(ys_box) - min(ys_box)) / scale
+        wall_like = (bbox_h > cell_h * 0.75 and bbox_w < cell_w * 0.35) or \
+                    (bbox_w > cell_w * 0.75 and bbox_h < cell_h * 0.35)
+        # "1" is the character most easily confused with a wall stroke, so
+        # hold it to a stricter confidence bar than other digits.
+        min_conf = 0.65 if val == 1 else 0.40
+        if wall_like or conf < min_conf:
+            continue
+
+        cell = _nearest_cell_from_point(cx, cy, xs, ys)
+        if cell is None:
+            continue
+
+        if cell not in best_conf or conf > best_conf[cell]:
+            best_conf[cell] = float(conf)
+            digits[cell] = val
 
     return digits
 
 
-def extract_cell_digit(cell_bgr: np.ndarray, reader) -> int:
-    """Contrast- and confidence-filtered single-cell digit extraction (used as a targeted fallback)."""
+def extract_cell_digit(cell_bgr: np.ndarray, reader, max_val: int = 144) -> int:
+    """Robust single-cell OCR fallback."""
     try:
         h, w = cell_bgr.shape[:2]
-        # Margin to exclude cell borders
-        margin_h = max(2, int(h * 0.18))
-        margin_w = max(2, int(w * 0.18))
+        margin_h = max(2, int(h * 0.20))
+        margin_w = max(2, int(w * 0.20))
+        if h - 2 * margin_h <= 2 or w - 2 * margin_w <= 2:
+            return 0
         inner = cell_bgr[margin_h:h - margin_h, margin_w:w - margin_w]
-
         if inner.size == 0:
             return 0
 
         gray = cv2.cvtColor(inner, cv2.COLOR_BGR2GRAY)
-
-        # Flat color / blank cell check
-        if gray.std() < 14.0:
+        if float(gray.std()) < 10.0:
             return 0
 
-        scaled = cv2.resize(inner, (0, 0), fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+        scaled = cv2.resize(inner, (0, 0), fx=4.0, fy=4.0, interpolation=cv2.INTER_CUBIC)
         scaled_gray = cv2.cvtColor(scaled, cv2.COLOR_BGR2GRAY)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
+        enhanced = clahe.apply(scaled_gray)
+        _, otsu = cv2.threshold(enhanced, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        _, otsu_inv = cv2.threshold(enhanced, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
 
-        _, otsu = cv2.threshold(scaled_gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        _, otsu_inv = cv2.threshold(scaled_gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-
-        variants = [scaled_gray, otsu, otsu_inv]
-
+        variants = [enhanced, otsu, otsu_inv]
+        best_val = 0
+        best_conf = 0.0
         for var_img in variants:
             try:
-                results = reader.readtext(var_img, allowlist="0123456789", detail=1)
-                for bbox, text, conf in results:
-                    raw_text = "".join(filter(str.isdigit, str(text))).strip()
-                    if raw_text and conf >= 0.40:
-                        val = int(raw_text)
-                        if 1 <= val <= 144:
-                            return val
+                results = reader.readtext(
+                    var_img,
+                    allowlist="0123456789",
+                    detail=1,
+                    paragraph=False,
+                )
             except Exception:
                 continue
+            for _, text, conf in results:
+                raw = "".join(filter(str.isdigit, str(text))).strip()
+                if not raw:
+                    continue
+                try:
+                    val = int(raw)
+                except ValueError:
+                    continue
+                # "1" is the character most easily confused with a lone wall
+                # stroke by OCR - hold it to a stricter bar than other digits.
+                min_conf = 0.72 if val == 1 else 0.55
+                if 1 <= val <= max_val and conf >= min_conf and conf > best_conf:
+                    best_val = val
+                    best_conf = float(conf)
+        return best_val
     except Exception:
-        pass
-
-    return 0
+        return 0
 
 
 # =====================================================================
@@ -584,7 +1059,7 @@ class AreaSelector:
 class ZipApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("LinkedIn Zip Auto-Solver v3.7")
+        self.root.title("LinkedIn Zip Auto-Solver v3.8")
         self.root.geometry("620x900")
         self.root.resizable(True, True)
 
@@ -622,12 +1097,21 @@ class ZipApp:
         settings_frame.pack(fill=tk.X, padx=20, pady=2)
 
         tk.Label(settings_frame, text="Grid Size (N x N):", font=("Helvetica", 9)).grid(row=0, column=0, sticky="w")
-        spin_grid = tk.Spinbox(
-            settings_frame, from_=4, to=12, width=5,
-            textvariable=self.grid_size_var, font=("Helvetica", 9, "bold"),
-            command=self._on_manual_size_change
-        )
-        spin_grid.grid(row=0, column=1, padx=6)
+        size_btn_frame = tk.Frame(settings_frame)
+        size_btn_frame.grid(row=0, column=1, padx=6, sticky="w")
+        # The game only ever uses 6x6/8x8/10x10/12x12 (Easy/Medium/Hard/Expert)
+        # - a free 4-12 spinbox meant clicking through several wrong sizes to
+        # reach the one you actually wanted. These are direct one-click presets.
+        self.size_buttons: Dict[int, tk.Button] = {}
+        for size in (6, 8, 10, 12):
+            b = tk.Button(
+                size_btn_frame, text=f"{size}x{size}", width=5,
+                font=("Helvetica", 9, "bold"),
+                command=lambda s=size: self._set_manual_size(s)
+            )
+            b.pack(side=tk.LEFT, padx=1)
+            self.size_buttons[size] = b
+        self._refresh_size_buttons()
 
         chk_auto_size = tk.Checkbutton(
             settings_frame, text="Auto-detect size", variable=self.auto_size_var, font=("Helvetica", 8)
@@ -648,6 +1132,7 @@ class ZipApp:
             font=("Helvetica", 11, "bold"), height=2
         )
         btn_auto_all.pack(fill=tk.X, padx=20, pady=4)
+        self.btn_auto_all = btn_auto_all
 
         # Manual snip & recalculate buttons
         btn_frame = tk.Frame(self.root)
@@ -659,10 +1144,19 @@ class ZipApp:
             font=("Helvetica", 9, "bold"), height=1
         )
         btn_snip.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
+        self.btn_snip = btn_snip
 
         btn_calc = tk.Button(
-            btn_frame, text="🧩 Recalculate Solution",
-            command=self.solve_from_editor, bg="#0288d1", fg="white",
+            btn_frame, text="🧩 Recalculate && Draw",
+            # Manual edits (fixing an OCR mistake, toggling a wall) now go
+            # straight into solving AND drawing on screen - there's no
+            # separate "Auto-Play on Screen" step anymore. Every other
+            # internal recalculate (single cell/wall edit callbacks) still
+            # calls solve_from_editor() with auto_play_on_success left False,
+            # so a valid path is not draw automatically on every keystroke -
+            # only this explicit button commits to drawing.
+            command=lambda: self.solve_from_editor(auto_play_on_success=True),
+            bg="#0288d1", fg="white",
             font=("Helvetica", 9, "bold"), height=1
         )
         btn_calc.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(2, 0))
@@ -693,14 +1187,6 @@ class ZipApp:
         )
         self.lbl_status.pack(pady=3)
 
-        # Draw button
-        self.btn_auto_play = tk.Button(
-            self.root, text="🚀 Auto-Play on Screen",
-            command=self.start_auto_play, bg="#057642", fg="white",
-            font=("Helvetica", 11, "bold"), height=2, state=tk.DISABLED
-        )
-        self.btn_auto_play.pack(fill=tk.X, padx=20, pady=4)
-
         # Output / log box
         self.txt_result = tk.Text(self.root, height=5, width=62, font=("Consolas", 8))
         self.txt_result.pack(padx=20, pady=3)
@@ -711,6 +1197,8 @@ class ZipApp:
     def _ensure_reader_loaded(self):
         if self.reader is not None:
             return
+        import io
+        import contextlib
         import easyocr
 
         has_cuda = False
@@ -720,12 +1208,20 @@ class ZipApp:
         except Exception:
             has_cuda = False
 
+        # EasyOCR prints a raw "Using CPU. Note: ..." line straight to stdout
+        # on init, which isn't a Python warning we can filter -- redirect it
+        # away so it doesn't clutter the console/log the app is run from.
+        _silence = io.StringIO()
         try:
-            self.reader = easyocr.Reader(["en"], gpu=has_cuda)
-            self.device_info = "GPU (CUDA)" if has_cuda else "CPU"
-        except Exception:
-            self.reader = easyocr.Reader(["en"], gpu=False)
-            self.device_info = "CPU (Fallback)"
+            with contextlib.redirect_stdout(_silence), contextlib.redirect_stderr(_silence):
+                try:
+                    self.reader = easyocr.Reader(["en"], gpu=has_cuda)
+                    self.device_info = "GPU (CUDA)" if has_cuda else "CPU"
+                except Exception:
+                    self.reader = easyocr.Reader(["en"], gpu=False)
+                    self.device_info = "CPU (Fallback)"
+        finally:
+            pass
 
     def _preload_ocr_engine(self):
         """
@@ -733,19 +1229,58 @@ class ZipApp:
         on the first scan. EasyOCR's one-time model load is the main reason
         the very first solve used to feel slow -- by the time the user clicks
         Fast Solve, the engine is typically already warmed up and ready.
+
+        The Fast Solve and Manual Snip buttons are disabled with a clear red
+        warning while this is in progress, so the person can't accidentally
+        start a scan before the engine is ready.
         """
+        self.btn_auto_all.config(state=tk.DISABLED)
+        self.btn_snip.config(state=tk.DISABLED)
+        self.lbl_status.config(
+            text="⚠ Loading OCR engine — please wait before starting Zip (do not click Fast Solve yet)...",
+            fg="red"
+        )
+
         def _worker():
             try:
                 self._ensure_reader_loaded()
-                self.root.after(0, lambda: self.lbl_status.config(
-                    text=f"Status: Ready [{self.device_info}]. Click 'FAST SOLVE' or 'Manual Snip'.", fg="gray"
-                ))
+
+                def _on_ready():
+                    self.btn_auto_all.config(state=tk.NORMAL)
+                    self.btn_snip.config(state=tk.NORMAL)
+                    self.lbl_status.config(
+                        text=f"Status: Ready [{self.device_info}]. Click 'FAST SOLVE' or 'Manual Snip'.", fg="gray"
+                    )
+
+                self.root.after(0, _on_ready)
             except Exception as e:
-                self.root.after(0, lambda: self.lbl_status.config(
-                    text=f"Status: OCR engine failed to load ({e}). It will retry on first scan.", fg="red"
-                ))
+                def _on_fail():
+                    self.btn_auto_all.config(state=tk.NORMAL)
+                    self.btn_snip.config(state=tk.NORMAL)
+                    self.lbl_status.config(
+                        text=f"Status: OCR engine failed to load ({e}). It will retry on first scan.", fg="red"
+                    )
+                self.root.after(0, _on_fail)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _set_manual_size(self, size: int) -> None:
+        """Wired to the 6/8/10/12 preset buttons. Picking one is an explicit
+        override, so it also turns off Auto-detect size - otherwise the next
+        scan would silently re-detect a different N and your click would look
+        like it did nothing."""
+        self.grid_size_var.set(size)
+        self.auto_size_var.set(False)
+        self._refresh_size_buttons()
+        self._on_manual_size_change()
+
+    def _refresh_size_buttons(self) -> None:
+        current = self.grid_size_var.get()
+        for size, btn in self.size_buttons.items():
+            if size == current:
+                btn.config(bg="#0a66c2", fg="white", relief=tk.SUNKEN)
+            else:
+                btn.config(bg="#e8e8e8", fg="black", relief=tk.RAISED)
 
     def _on_manual_size_change(self):
         self.grid_numbers = {}
@@ -862,9 +1397,13 @@ class ZipApp:
     # -----------------------------------------------------------------
     def start_auto_detect_pipeline(self):
         self.lbl_status.config(text="Status: Scanning screen for game board...", fg="blue")
-        self.root.iconify()
-        # Shortened from 400ms: just enough for the window to actually minimize
-        # before the screenshot is taken, without adding a noticeable delay.
+        # withdraw() removes the window instantly (no taskbar-minimize
+        # animation like iconify() has on Windows). iconify() was still
+        # partially visible when the screenshot fired, so its own panel
+        # got captured and confused board/wall detection, especially on
+        # denser grids (8x8+) where its UI lines look like extra cells.
+        self.root.withdraw()
+        self.root.update_idletasks()
         self.root.after(150, self._execute_screen_scan)
 
     def _execute_screen_scan(self):
@@ -872,49 +1411,85 @@ class ZipApp:
             try:
                 screenshot = ImageGrab.grab()
                 screen_bgr = cv2.cvtColor(np.array(screenshot), cv2.COLOR_RGB2BGR)
-                board_box = auto_detect_board(screen_bgr)
+                board_box, all_candidates = auto_detect_board(screen_bgr, collect_debug=True)
+
+                # Debug dump: full screen with EVERY considered candidate box
+                # drawn (not just the winner), color-coded by why it did or
+                # didn't pass, plus the winner (or "not found") marked clearly.
+                # This is what actually tells us whether nothing was found at
+                # all, or things were found and rejected, and why.
+                debug_full = screen_bgr.copy()
+                for (cx0, cy0, cw, ch, cscore) in all_candidates:
+                    color = (0, 200, 255) if cscore >= 0 else (60, 60, 200)  # orange=passed grid check, dark red=failed
+                    cv2.rectangle(debug_full, (cx0, cy0), (cx0 + cw, cy0 + ch), color, 1)
+                    cv2.putText(debug_full, f"{cscore:.2f}", (cx0 + 3, cy0 + 15),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
+                if board_box:
+                    bx, by, bw, bh = board_box
+                    cv2.rectangle(debug_full, (bx, by), (bx + bw, by + bh), (0, 255, 0), 3)
+                else:
+                    cv2.putText(debug_full, f"NO BOARD DETECTED ({len(all_candidates)} candidates tried)",
+                                (40, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (0, 0, 255), 3)
+                _save_debug_image("last_scan_full.png", debug_full)
 
                 def _on_scan_finished():
                     self.root.deiconify()
+                    self.root.lift()
                     if board_box:
                         x, y, w, h = board_box
                         cropped = screenshot.crop((x, y, x + w, y + h))
                         self.lbl_status.config(
                             text=f"Status: Board auto-detected at ({x},{y}, {w}x{h}). Running OCR...", fg="green"
                         )
-                        self.run_pipeline(cropped, offset_x=x, offset_y=y)
+                        self.run_pipeline(cropped, offset_x=x, offset_y=y, auto_play_after=True)
                     else:
+                        # Fast Solve must never launch a second capture/snipping flow.
+                        # Manual Snip remains available as a separate button.
                         self.lbl_status.config(
-                            text="Status: Auto-detect couldn't isolate board. Opening manual snip...", fg="orange"
+                            text="Status: Fast Solve could not locate the board in the captured screen. Use Manual Snip.",
+                            fg="orange"
                         )
-                        self.root.after(300, self.start_snip)
 
                 self.root.after(0, _on_scan_finished)
             except Exception as e:
                 def _on_error():
                     self.root.deiconify()
+                    self.root.lift()
                     self.lbl_status.config(text=f"Status: Error during screen scan: {e}", fg="red")
                 self.root.after(0, _on_error)
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def start_snip(self):
-        self.root.iconify()
+        self.root.withdraw()
+        self.root.update_idletasks()
         self.root.after(150, lambda: AreaSelector(self.root, self.process_selected_area))
 
     def process_selected_area(self, x1: int, y1: int, x2: int, y2: int):
-        self.root.deiconify()
         if x2 - x1 < 60 or y2 - y1 < 60:
+            self.root.deiconify()
+            self.root.lift()
             self.lbl_status.config(text="Status: Selection too small. Try again.", fg="red")
             return
+        # The fullscreen selector overlay (AreaSelector) has already called
+        # self.top.destroy(), but give the event loop one tick to actually
+        # remove those pixels before grabbing, so no red selection-rectangle
+        # residue ends up in the captured board image.
+        self.root.update()
         screenshot = ImageGrab.grab(bbox=(x1, y1, x2, y2))
+        self.root.deiconify()
+        self.root.lift()
         self.lbl_status.config(text="Status: Processing OCR on selected area...", fg="blue")
-        self.run_pipeline(screenshot, offset_x=x1, offset_y=y1)
+        # Same one-shot behavior as Fast Solve now: OCR + solve + draw,
+        # no separate "Auto-Play on Screen" click needed afterwards.
+        self.run_pipeline(screenshot, offset_x=x1, offset_y=y1, auto_play_after=True)
 
-    def run_pipeline(self, pil_img: Image.Image, offset_x: int, offset_y: int):
-        threading.Thread(target=self._async_ocr, args=(pil_img, offset_x, offset_y), daemon=True).start()
+    def run_pipeline(self, pil_img: Image.Image, offset_x: int, offset_y: int, auto_play_after: bool = False):
+        threading.Thread(
+            target=self._async_ocr, args=(pil_img, offset_x, offset_y, auto_play_after), daemon=True
+        ).start()
 
-    def _async_ocr(self, pil_img: Image.Image, offset_x: int, offset_y: int):
+    def _async_ocr(self, pil_img: Image.Image, offset_x: int, offset_y: int, auto_play_after: bool = False):
         try:
             if self.reader is None:
                 self.root.after(0, lambda: self.lbl_status.config(text="Status: Loading OCR engine...", fg="blue"))
@@ -929,17 +1504,33 @@ class ZipApp:
                 if detected_n:
                     n = detected_n
 
-            # Precise float cell sizes (avoids pixel drift)
-            cell_w = float(w) / n
-            cell_h = float(h) / n
+            # Use the actual detected grid geometry for both OCR assignment and
+            # mouse coordinates. The previous equal-pixel assumption caused
+            # cumulative drift on larger boards.
+            xs, ys = _cell_bounds(img, n, n)
 
             self.last_board_bgr = img  # kept for the "Re-scan Walls" button
+            # Unannotated crop, saved before any overlay is drawn on top of
+            # it - last_scan_grid.png below already has the green/red/blue
+            # debug drawing burned into its pixels, which makes it useless
+            # for checking what OCR actually saw at a given spot (the label
+            # itself is what you'd be looking at, not the underlying pixels).
+            # This one is the ground truth for that kind of check.
+            _save_debug_image("last_scan_board_raw.png", img)
+
+            # Walls are now detected BEFORE digit OCR (previously computed
+            # after), specifically so the digit-detection passes below can
+            # exclude wall-adjacent margins - a wall corner intruding into a
+            # cell's "inner" crop was being misread as a digit (most often a
+            # thin wall stroke read as "1"), especially on denser 8x8+ boards
+            # where the margin is only a few pixels wide.
+            walls = detect_walls(img, n, n)
 
             extracted_coords = {}
             for r in range(n):
                 for c in range(n):
-                    cx = int(offset_x + (c + 0.5) * cell_w)
-                    cy = int(offset_y + (r + 0.5) * cell_h)
+                    cx = int(round(offset_x + (float(xs[c]) + float(xs[c + 1])) * 0.5))
+                    cy = int(round(offset_y + (float(ys[r]) + float(ys[r + 1])) * 0.5))
                     extracted_coords[(r, c)] = (cx, cy)
 
             # PHASE 1 (speed): OCR the whole board in a single pass
@@ -950,27 +1541,69 @@ class ZipApp:
             # but were missed by Phase 1. This keeps the speed win (only a
             # handful of suspect cells get re-scanned) while recovering
             # accuracy that a single fast pass can lose.
-            nonblank_cells = find_nonblank_cells(img, n, n)
+            nonblank_cells = find_nonblank_cells(img, n, n, walls=walls)
             missing_cells = nonblank_cells - set(digits_map.keys())
             for (r, c) in missing_cells:
-                x0, x1 = int(c * cell_w), int((c + 1) * cell_w)
-                y0, y1 = int(r * cell_h), int((r + 1) * cell_h)
-                crop = img[y0:y1, x0:x1]
-                val = extract_cell_digit(crop, self.reader)
+                x0, x1 = int(round(xs[c])), int(round(xs[c + 1]))
+                y0, y1 = int(round(ys[r])), int(round(ys[r + 1]))
+                # Same wall-margin exclusion as find_nonblank_cells: shrink
+                # the crop further on any side that has a detected wall so
+                # extract_cell_digit never sees the wall stroke itself.
+                top, bottom, left, right = _wall_sides(walls, r, c, n, n)
+                cw, ch = x1 - x0, y1 - y0
+                cx0 = x0 + int(cw * 0.16) if left else x0
+                cx1 = x1 - int(cw * 0.16) if right else x1
+                cy0 = y0 + int(ch * 0.16) if top else y0
+                cy1 = y1 - int(ch * 0.16) if bottom else y1
+                if cx1 - cx0 < cw * 0.5:
+                    cx0, cx1 = x0, x1
+                if cy1 - cy0 < ch * 0.5:
+                    cy0, cy1 = y0, y1
+                crop = img[cy0:cy1, cx0:cx1]
+                val = extract_cell_digit(crop, self.reader, max_val=n * n)
                 if val > 0:
                     digits_map[(r, c)] = val
 
-            # Auto-detect walls
-            walls = detect_walls(img, n, n)
+            # Debug dump: the exact grid lines / walls / digits the pipeline
+            # decided on, drawn over the captured board. If the size or the
+            # drawn grid looks wrong, zip_debug/last_scan_grid.png shows why
+            # (misplaced lines, misread digits, missed walls) instead of
+            # having to guess from symptoms alone.
+            try:
+                debug_grid = img.copy()
+                for gx in xs:
+                    xi = int(round(gx))
+                    cv2.line(debug_grid, (xi, 0), (xi, img.shape[0]), (0, 255, 0), 1)
+                for gy in ys:
+                    yi = int(round(gy))
+                    cv2.line(debug_grid, (0, yi), (img.shape[1], yi), (0, 255, 0), 1)
+                for edge in walls:
+                    (er1, ec1), (er2, ec2) = sorted(edge)
+                    if er1 == er2:
+                        wx = int(round(xs[max(ec1, ec2)]))
+                        cv2.line(debug_grid, (wx, int(round(ys[er1]))), (wx, int(round(ys[er1 + 1]))), (0, 0, 255), 3)
+                    else:
+                        wy = int(round(ys[max(er1, er2)]))
+                        cv2.line(debug_grid, (int(round(xs[ec1])), wy), (int(round(xs[ec1 + 1])), wy), (0, 0, 255), 3)
+                for (dr, dc), dval in digits_map.items():
+                    dcx = int(round((xs[dc] + xs[dc + 1]) / 2))
+                    dcy = int(round((ys[dr] + ys[dr + 1]) / 2))
+                    cv2.putText(debug_grid, str(dval), (dcx - 8, dcy + 8),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 0, 0), 2)
+                cv2.putText(debug_grid, f"n={n}", (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 0, 0), 2)
+                _save_debug_image("last_scan_grid.png", debug_grid)
+            except Exception:
+                pass
 
             def _update_ui_with_ocr():
                 self.grid_size_var.set(n)
+                self._refresh_size_buttons()
                 self._rebuild_grid_editor()
                 self.screen_coords = extracted_coords
                 self.grid_numbers = dict(digits_map)
                 self.walls = walls
                 self._redraw_grid_canvas()
-                self.solve_from_editor()
+                self.solve_from_editor(auto_play_on_success=auto_play_after)
 
             self.root.after(0, _update_ui_with_ocr)
         except Exception as e:
@@ -979,21 +1612,26 @@ class ZipApp:
     # -----------------------------------------------------------------
     # Solving
     # -----------------------------------------------------------------
-    def solve_from_editor(self):
+    def solve_from_editor(self, auto_play_on_success: bool = False):
         n = self.grid_size_var.get()
         grid = [[0] * n for _ in range(n)]
         target_nums = {}
 
-        for (r, c), val in self.grid_numbers.items():
-            if 0 <= r < n and 0 <= c < n:
-                grid[r][c] = val
-                target_nums[val] = (r, c)
+        # Safety net: silently drop any checkpoint number outside the valid
+        # range for this grid size, rather than letting one bad value (e.g.
+        # a garbled OCR read) cascade into a total validation failure.
+        for (r, c), val in list(self.grid_numbers.items()):
+            if not (0 <= r < n and 0 <= c < n):
+                continue
+            if not (1 <= val <= n * n):
+                continue
+            grid[r][c] = val
+            target_nums[val] = (r, c)
 
         if 1 not in target_nums:
             self.lbl_status.config(
                 text="Status: Node '1' missing. Click the start cell and type 1, then click Recalculate!", fg="red"
             )
-            self.btn_auto_play.config(state=tk.DISABLED)
             return
 
         max_num = max(target_nums.keys())
@@ -1002,7 +1640,6 @@ class ZipApp:
             self.lbl_status.config(
                 text=f"Status: Missing target number(s): {missing_nums}. Check preview grid!", fg="red"
             )
-            self.btn_auto_play.config(state=tk.DISABLED)
             return
 
         walls = set(self.walls)
@@ -1010,37 +1647,37 @@ class ZipApp:
         # AVOID FREEZING ON LARGE GRIDS (10x10-12x12): solve_zip can potentially
         # take a few seconds (especially with missing/incorrect walls or
         # numbers). So the search runs on its own thread; the UI stays responsive.
-        self.btn_auto_play.config(state=tk.DISABLED)
         self.lbl_status.config(text="Status: Solving...", fg="blue")
 
         def _worker():
             t_start = time.time()
             path = solve_zip(grid, target_nums, walls)
             solve_time = (time.time() - t_start) * 1000
-            self.root.after(0, lambda: self._on_solve_finished(path, target_nums, solve_time))
+            self.root.after(0, lambda: self._on_solve_finished(path, target_nums, solve_time, auto_play_on_success))
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_solve_finished(self, path, target_nums, solve_time):
+    def _on_solve_finished(self, path, target_nums, solve_time, auto_play_on_success: bool = False):
         if path:
             self.solution_path = path
             self.lbl_status.config(
                 text=f"Status: Solved ({len(path)} steps in {solve_time:.1f} ms) [{self.device_info}]. Ready to Draw!", fg="green"
             )
-            self.btn_auto_play.config(state=tk.NORMAL)
 
             self.txt_result.delete("1.0", tk.END)
             self.txt_result.insert(tk.END, f"Target Checkpoints: {dict(sorted(target_nums.items()))}\n")
             self.txt_result.insert(tk.END, f"Solution Path ({len(path)} steps):\n{path}")
+
+            if auto_play_on_success:
+                # Fast Solve = scan + solve + draw in one action, no extra click and no extra wait needed.
+                self.start_auto_play(skip_countdown=True)
         elif solve_time >= 14500:  # close to the max_seconds limit: likely timed out
             self.lbl_status.config(
                 text="Status: Timed out. Likely a missing/incorrect wall or checkpoint number — check the grid & walls.",
                 fg="red",
             )
-            self.btn_auto_play.config(state=tk.DISABLED)
         else:
             self.lbl_status.config(text="Status: No valid path found. Check/correct numbers in preview.", fg="red")
-            self.btn_auto_play.config(state=tk.DISABLED)
 
     def rescan_walls(self):
         """Re-runs wall detection on the last captured screenshot."""
@@ -1059,14 +1696,18 @@ class ZipApp:
     # -----------------------------------------------------------------
     # Auto-Play (drawing the solution on screen)
     # -----------------------------------------------------------------
-    def start_auto_play(self):
+    def start_auto_play(self, skip_countdown: bool = False):
         if not self.solution_path:
             return
-        self.lbl_status.config(text="Status: Drawing starts in 2 seconds... Release mouse!", fg="orange")
-        threading.Thread(target=self._play_steps, daemon=True).start()
+        if skip_countdown:
+            self.lbl_status.config(text="Status: Drawing now...", fg="orange")
+        else:
+            self.lbl_status.config(text="Status: Drawing starts in 2 seconds... Release mouse!", fg="orange")
+        threading.Thread(target=self._play_steps, args=(skip_countdown,), daemon=True).start()
 
-    def _play_steps(self):
-        time.sleep(2)
+    def _play_steps(self, skip_countdown: bool = False):
+        if not skip_countdown:
+            time.sleep(2)
         # Enforce a minimum step duration so the page reliably registers each
         # cell; very small values (e.g. 0.005s) let the browser miss mouse
         # events, which made Auto-Play look "broken".
