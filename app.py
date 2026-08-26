@@ -4,6 +4,7 @@ LinkedIn Zip Auto-Solver (v3.8)
 
 import sys
 import os
+import re
 import time
 import warnings
 warnings.filterwarnings('ignore')
@@ -275,42 +276,14 @@ def _find_projection_peaks(signal: np.ndarray, min_distance: int, threshold_rati
     return selected
 
 
-def _match_grid_lines(peaks: List[int], length: int, n: int) -> Tuple[float, Optional[np.ndarray], int]:
-    """Fits n+1 grid boundaries to detected projection peaks.
-
-    BUGFIX (v3.9): this used to assume `step = length / n` (i.e. that the
-    crop's raw width/height was *exactly* n cells, edge to edge) and then
-    force-pinned line 0 and line n to the crop's literal edges
-    (`expected[0] = 0.0`, `expected[-1] = length`) no matter what the data
-    said. Fast Solve's auto-detected crop almost never has pixel-perfect
-    zero margin around the real board, so that forced assumption alone was
-    enough to (a) make every n score badly -> "board not detected", (b) make
-    some *other* n accidentally score better -> wrong grid size chosen, and
-    (c) even when n came out correct, silently bake a wrong per-cell pitch
-    into every downstream coordinate -> grid drawn increasingly off toward
-    the far edge. All three reported symptoms trace back to this one
-    assumption.
-
-    Fix: estimate the cell pitch ("step") from the actual spacing between
-    detected peaks instead of the crop's raw dimensions, and search the
-    phase (offset of line 0) across the *whole* plausible margin instead of
-    only +-12% of one cell. Endpoints are only ever set from a real matched
-    peak - never force-clamped to the crop edge.
-    """
-    if len(peaks) < n + 1:
-        return -1.0, None, 0
-
-    p = np.asarray(sorted(set(peaks)), dtype=np.float32)
-    naive_step = float(length) / float(n)
-
-    # Data-driven pitch estimate: look at consecutive peak spacings that are
-    # plausibly "one cell wide" and take their median. This is what lets the
-    # fit tolerate a crop that isn't flush with the true board edges.
-    diffs = np.diff(p)
-    plausible = diffs[(diffs >= naive_step * 0.5) & (diffs <= naive_step * 1.5)]
-    step = float(np.median(plausible)) if plausible.size else naive_step
+def _fit_grid_lines_for_step(
+    p: np.ndarray, length: int, n: int, step: float, min_matched: int,
+    best_score: float, best_lines: Optional[np.ndarray], best_matched: int,
+) -> Tuple[float, Optional[np.ndarray], int]:
+    """Phase-searches one step hypothesis against the peaks, updating the
+    running best fit (across possibly multiple step hypotheses) in place."""
     if step <= 0:
-        step = naive_step
+        return best_score, best_lines, best_matched
 
     # Search every offset that could place all n+1 lines inside
     # [-0.3*step, length+0.3*step], not just offsets near zero. This covers
@@ -321,16 +294,19 @@ def _match_grid_lines(peaks: List[int], length: int, n: int) -> Tuple[float, Opt
     num_candidates = int(np.clip((phase_hi - phase_lo) / max(1.0, step * 0.08), 5, 80))
     phase_candidates = np.linspace(phase_lo, phase_hi, num_candidates)
 
-    best_score = -1.0
-    best_lines = None
-    best_matched = 0
-
     for phase in phase_candidates:
         expected = np.arange(n + 1, dtype=np.float32) * step + phase
         if expected[0] < -0.3 * step or expected[-1] > length + 0.3 * step:
             continue
 
-        tolerance = max(3.0, step * 0.18)
+        # Real browser-rendered cells aren't pixel-perfect equal (subpixel
+        # layout rounding spreads unevenly across cells) - on some boards the
+        # actual peak-to-peak spacing swings +-15-20% around the median step
+        # well within a real board and shouldn't be treated as noise on
+        # purely a factor of 0.18 tolerance. Confirmed against a genuine
+        # failing capture: 0.18 matched 0/9 lines, 0.22 matched 9/9 at their
+        # exact real positions with a clean score.
+        tolerance = max(3.0, step * 0.22)
         residuals = []
         matched = 0
         used = set()
@@ -352,17 +328,14 @@ def _match_grid_lines(peaks: List[int], length: int, n: int) -> Tuple[float, Opt
                 matched += 1
 
         coverage = matched / float(n + 1)
-        if residuals:
-            mean_residual = float(np.mean(residuals)) / step
-        else:
-            mean_residual = 1.0
+        mean_residual = float(np.mean(residuals)) / step if residuals else 1.0
 
         # Penalize extra detected peaks. This is what prevents a 4x4 estimate
         # from winning on an 8x8 board simply because every other line matches.
-        extra_penalty = abs(len(peaks) - (n + 1)) / float(max(1, n + 1))
+        extra_penalty = abs(len(p) - (n + 1)) / float(max(1, n + 1))
         score = coverage * 3.0 - mean_residual * 1.5 - extra_penalty * 1.75
 
-        if matched >= n + 1 and score > best_score:
+        if matched >= min_matched and score > best_score:
             best_score = score
             best_lines = np.clip(fitted, 0.0, float(length))
             best_matched = matched
@@ -370,8 +343,125 @@ def _match_grid_lines(peaks: List[int], length: int, n: int) -> Tuple[float, Opt
     return best_score, best_lines, best_matched
 
 
-def detect_grid_geometry(board_bgr: np.ndarray, n: int) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-    """Detects actual grid boundaries for a known N x N board."""
+def _match_grid_lines(
+    peaks: List[int], length: int, n: int, min_matched: Optional[int] = None
+) -> Tuple[float, Optional[np.ndarray], int]:
+    """Fits n+1 grid boundaries to detected projection peaks.
+
+    BUGFIX (v3.9): this used to assume `step = length / n` (i.e. that the
+    crop's raw width/height was *exactly* n cells, edge to edge) and then
+    force-pinned line 0 and line n to the crop's literal edges
+    (`expected[0] = 0.0`, `expected[-1] = length`) no matter what the data
+    said. Fast Solve's auto-detected crop almost never has pixel-perfect
+    zero margin around the real board, so that forced assumption alone was
+    enough to (a) make every n score badly -> "board not detected", (b) make
+    some *other* n accidentally score better -> wrong grid size chosen, and
+    (c) even when n came out correct, silently bake a wrong per-cell pitch
+    into every downstream coordinate -> grid drawn increasingly off toward
+    the far edge. All three reported symptoms trace back to this one
+    assumption.
+
+    Fix: estimate the cell pitch ("step") from the actual spacing between
+    detected peaks instead of the crop's raw dimensions, and search the
+    phase (offset of line 0) across the *whole* plausible margin instead of
+    only +-12% of one cell. Endpoints are only ever set from a real matched
+    peak - never force-clamped to the crop edge.
+    """
+    if min_matched is None:
+        min_matched = n + 1
+    if len(peaks) < min_matched:
+        return -1.0, None, 0
+
+    p = np.asarray(sorted(set(peaks)), dtype=np.float32)
+    naive_step = float(length) / float(n)
+
+    # Data-driven pitch estimate: look at consecutive peak spacings that are
+    # plausibly "one cell wide" and take their median. This is what lets the
+    # fit tolerate a crop that isn't flush with the true board edges.
+    diffs = np.diff(p)
+    plausible = diffs[(diffs >= naive_step * 0.5) & (diffs <= naive_step * 1.5)]
+    data_step = float(np.median(plausible)) if plausible.size else naive_step
+    if data_step <= 0:
+        data_step = naive_step
+
+    # When a real line is missing entirely (too faint to register as a
+    # peak), the *data-driven* step above is quietly wrong: it's the median
+    # of only the gaps that exist, which skews toward the true n-cell
+    # pitch's neighbor (e.g. one line missing out of 9 makes the remaining
+    # gaps average out closer to an 8-line spacing). That wrong step then
+    # drifts every line after the gap out of tolerance one by one. Trying
+    # the crop-width-implied step as a second hypothesis recovers this: it's
+    # only reliable when this crop's edges truly are close to the board's
+    # true edges, which is exactly the case once N itself is externally
+    # confirmed (min_matched relaxed below n+1) rather than guessed.
+    step_candidates = [data_step]
+    if abs(naive_step - data_step) > 1e-3:
+        step_candidates.append(naive_step)
+
+    best_score = -1.0
+    best_lines = None
+    best_matched = 0
+
+    for step in step_candidates:
+        best_score, best_lines, best_matched = _fit_grid_lines_for_step(
+            p, length, n, step, min_matched, best_score, best_lines, best_matched
+        )
+
+    if best_lines is not None and len(best_lines) >= 3:
+        # A single real peak can end up snapped from a nearby false edge
+        # (digit stroke, wall corner) instead of the true grid line, which
+        # locally squeezes one cell and stretches its neighbor even though
+        # every other line in the fit is fine. Refit step/phase by least
+        # squares over the whole line and replace only the points whose
+        # local gap is well outside the pattern with that smooth model
+        # position, rather than rejecting the whole board over one line.
+        idx = np.arange(len(best_lines), dtype=np.float32)
+        A = np.vstack([idx, np.ones_like(idx)]).T
+        refit_step, refit_phase = np.linalg.lstsq(A, best_lines, rcond=None)[0]
+        if refit_step > 0:
+            smooth = idx * refit_step + refit_phase
+            gaps = np.diff(best_lines)
+            med_gap = float(np.median(gaps)) if len(gaps) else refit_step
+            if med_gap > 0:
+                corrected = best_lines.copy()
+                last_k = len(best_lines) - 1
+                for k in range(len(best_lines)):
+                    local_gaps = []
+                    if k > 0:
+                        local_gaps.append(gaps[k - 1])
+                    if k < len(gaps):
+                        local_gaps.append(gaps[k])
+                    if local_gaps:
+                        worst = max(abs(g - med_gap) for g in local_gaps) / med_gap
+                        # The two boundary lines (first/last) only ever have
+                        # ONE neighboring gap to be judged against, versus two
+                        # for every interior line - so a genuinely-off
+                        # endpoint (crop margin noise, a faint outer edge)
+                        # is harder to catch at the interior points' 0.40
+                        # bar. Hold endpoints to a tighter bar since there's
+                        # nothing to cross-check them against.
+                        threshold = 0.22 if k in (0, last_k) else 0.40
+                        if worst > threshold:
+                            corrected[k] = smooth[k]
+                best_lines = np.clip(corrected, 0.0, float(length))
+
+    return best_score, best_lines, best_matched
+
+
+def detect_grid_geometry(
+    board_bgr: np.ndarray, n: int, allow_one_missing: bool = False
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Detects actual grid boundaries for a known N x N board.
+
+    allow_one_missing: when N is already confirmed from an external source
+    (the page's own "Hard 8x8" label) rather than guessed from peak counts,
+    a single real boundary line that's too faint to register in the pixel
+    projection can be safely filled in from the fitted step/phase model
+    instead of failing the whole board over it. This is NOT used when N
+    itself is still being guessed (detect_grid_size) - relaxing there would
+    make neighboring N guesses harder to tell apart, trading a
+    "board not found" failure for a wrong-size false positive instead.
+    """
     if board_bgr is None or board_bgr.size == 0 or n < 2:
         return None
 
@@ -395,18 +485,19 @@ def detect_grid_geometry(board_bgr: np.ndarray, n: int) -> Optional[Tuple[np.nda
     x_peaks = _find_projection_peaks(x_signal, min_dist_x, 0.16)
     y_peaks = _find_projection_peaks(y_signal, min_dist_y, 0.16)
 
-    sx, xs, mx = _match_grid_lines(x_peaks, w, n)
-    sy, ys, my = _match_grid_lines(y_peaks, h, n)
-    if xs is None or ys is None or mx < n + 1 or my < n + 1:
+    min_matched = n if allow_one_missing else n + 1
+    sx, xs, mx = _match_grid_lines(x_peaks, w, n, min_matched=min_matched)
+    sy, ys, my = _match_grid_lines(y_peaks, h, n, min_matched=min_matched)
+    if xs is None or ys is None or mx < min_matched or my < min_matched:
         return None
 
     x_sizes = np.diff(xs)
     y_sizes = np.diff(ys)
     if np.min(x_sizes) <= 0 or np.min(y_sizes) <= 0:
         return None
-    if np.max(x_sizes) / np.min(x_sizes) > 1.30:
+    if np.max(x_sizes) / np.min(x_sizes) > 1.45:
         return None
-    if np.max(y_sizes) / np.min(y_sizes) > 1.30:
+    if np.max(y_sizes) / np.min(y_sizes) > 1.45:
         return None
 
     # A real grid should be strong on both axes, not just one.
@@ -471,10 +562,64 @@ def detect_grid_size(board_bgr: np.ndarray, min_n: int = 4, max_n: int = 12) -> 
     return int(best_n)
 
 
-def _cell_bounds(board_bgr: np.ndarray, rows: int, cols: int) -> Tuple[np.ndarray, np.ndarray]:
+def read_size_from_label(
+    screen_bgr: np.ndarray, board_box: Tuple[int, int, int, int], reader
+) -> Optional[int]:
+    """Reads the actual board size straight off the page's own "Hard 6x6" /
+    "Medium 8x8" difficulty pill above the grid, instead of inferring it from
+    grid-line pixel counting.
+
+    Counting internal grid lines is fundamentally ambiguous when even one
+    real line is too faint to register (a genuine 8x8 board with 8 of its 9
+    boundary lines detectable is pixel-for-pixel indistinguishable from a
+    real 7x7 board - there's no amount of tolerance tuning that resolves
+    that from the peaks alone). The page already states the size in plain
+    text; reading it directly sidesteps the ambiguity rather than guessing
+    around it.
+    """
+    if reader is None or board_box is None:
+        return None
+    try:
+        x, y, w, h = board_box
+        screen_h, screen_w = screen_bgr.shape[:2]
+        # The difficulty pill sits just above the board, roughly the same
+        # width or narrower - a generous strip covers it regardless of the
+        # exact vertical gap between it and the grid.
+        ly0 = max(0, y - 145)
+        ly1 = min(screen_h, y + 20)
+        # Left-aligned to the page's content column, not the board's own
+        # left edge (the board can be narrower than the content area and
+        # sit centered under it) - scan from the page's left margin rather
+        # than guess a fixed offset from the board that only holds at one
+        # particular zoom/window size.
+        lx0 = 0
+        lx1 = min(screen_w, x + w + 40)
+        if ly1 <= ly0 or lx1 <= lx0:
+            return None
+        label_crop = screen_bgr[ly0:ly1, lx0:lx1]
+
+        results = reader.readtext(label_crop, detail=1, paragraph=False)
+        pattern = re.compile(r"(\d{1,2})\s*[xX×]\s*(\d{1,2})")
+        for _, text, conf in results:
+            if conf < 0.35:
+                continue
+            m = pattern.search(str(text))
+            if not m:
+                continue
+            a, b = int(m.group(1)), int(m.group(2))
+            if a == b and 4 <= a <= 14:
+                return a
+    except Exception:
+        pass
+    return None
+
+
+def _cell_bounds(
+    board_bgr: np.ndarray, rows: int, cols: int, allow_one_missing: bool = False
+) -> Tuple[np.ndarray, np.ndarray]:
     """Returns detected cell boundaries with an equal-grid fallback."""
     if rows == cols:
-        geometry = detect_grid_geometry(board_bgr, rows)
+        geometry = detect_grid_geometry(board_bgr, rows, allow_one_missing=allow_one_missing)
         if geometry is not None:
             return geometry
 
@@ -622,13 +767,25 @@ def parse_walls(text: str) -> WallSet:
 # =====================================================================
 # 2. AUTOMATIC BOARD LOCATOR & ENHANCED OCR
 # =====================================================================
-def _board_candidate_score(crop: np.ndarray) -> float:
-    """Scores a square crop by regular grid evidence across supported sizes."""
+def _board_candidate_info(crop: np.ndarray, known_n: Optional[int] = None) -> Optional[dict]:
+    """Scores a square crop by regular grid evidence, and - when it scores -
+    also returns the fitted grid geometry, so the caller can re-crop to the
+    grid's *actual* boundary instead of the loose contour box that produced
+    this candidate. Returns None for anything that doesn't pass.
+
+    known_n: when the page's own "Hard 8x8" label was already read, use that
+    N directly (with a relaxed one-line-may-be-missing match) instead of
+    guessing N from peak counts - guessing is where an 8x8 board with one
+    too-faint boundary line gets silently misread as a 7x7 board (8 real
+    peaks fit a complete 7x7 grid and an incomplete 8x8 grid about equally
+    well from pixels alone; there's no resolving that ambiguity without
+    outside information).
+    """
     if crop is None or crop.size == 0:
-        return -1.0
+        return None
     h, w = crop.shape[:2]
     if min(h, w) < 120:
-        return -1.0
+        return None
 
     aspect = min(w, h) / max(w, h)
     # Hard-rejecting anything below 0.94 threw out real boards whenever the
@@ -637,15 +794,19 @@ def _board_candidate_score(crop: np.ndarray) -> float:
     # that. Only reject clearly non-square regions here; the aspect factor
     # in the final score below still penalizes imperfect squares.
     if aspect < 0.80:
-        return -1.0
+        return None
 
-    detected_n = detect_grid_size(crop, 4, 12)
-    if detected_n is None:
-        return -1.0
+    if known_n is not None:
+        detected_n = known_n
+        geometry = detect_grid_geometry(crop, detected_n, allow_one_missing=True)
+    else:
+        detected_n = detect_grid_size(crop, 4, 12)
+        if detected_n is None:
+            return None
+        geometry = detect_grid_geometry(crop, detected_n)
 
-    geometry = detect_grid_geometry(crop, detected_n)
     if geometry is None:
-        return -1.0
+        return None
 
     xs, ys = geometry
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -660,15 +821,16 @@ def _board_candidate_score(crop: np.ndarray) -> float:
         edge_values.append(float(np.mean(gy[max(0, yi - 2):min(h, yi + 3), :])))
 
     if not edge_values:
-        return -1.0
+        return None
 
     # Penalize very small boards and reward square/aspect consistency.
     edge_score = float(np.mean(edge_values))
     size_score = min(1.0, (min(w, h) / 260.0))
-    return edge_score * (0.45 + 0.55 * aspect) * (0.70 + 0.30 * size_score)
+    score = edge_score * (0.45 + 0.55 * aspect) * (0.70 + 0.30 * size_score)
+    return {"score": score, "n": detected_n, "xs": xs, "ys": ys}
 
 
-def auto_detect_board(screen_bgr: np.ndarray, collect_debug: bool = False):
+def auto_detect_board(screen_bgr: np.ndarray, collect_debug: bool = False, known_n: Optional[int] = None):
     """
     Finds the most grid-like square region instead of simply taking the largest
     square contour on screen. This avoids selecting unrelated cards, panels or
@@ -742,18 +904,51 @@ def auto_detect_board(screen_bgr: np.ndarray, collect_debug: bool = False):
                 seen_boxes.add(key)
 
                 crop = screen_bgr[y0:y1, x0:x1]
-                score = _board_candidate_score(crop)
-                candidates.append((x0, y0, x1 - x0, y1 - y0, score))
+                info = _board_candidate_info(crop, known_n=known_n)
+                score = info["score"] if info else -1.0
+                candidates.append((x0, y0, x1 - x0, y1 - y0, score, info))
 
         passing = [c for c in candidates if c[4] >= 0]
 
         if not passing:
-            return (None, candidates) if collect_debug else None
+            debug_out = [c[:5] for c in candidates]
+            return (None, debug_out) if collect_debug else None
 
         # Prefer grid evidence first, area second. The previous version always
         # chose the largest square, which was the main source of false board picks.
         passing.sort(key=lambda item: (item[4], item[2] * item[3]), reverse=True)
-        x, y, w, h, _ = passing[0]
+        x, y, w, h, _, info = passing[0]
+
+        # The contour box (even after the shrink/pad above) is still just a
+        # rough guess - it can carry several extra pixels to tens of pixels
+        # of slack on any side (rounded-corner padding, a fused label, the
+        # dilation kernel's own footprint). That slack is exactly what made
+        # Fast Solve's crop meaningfully looser than a hand-dragged Manual
+        # Snip, which in turn threw off grid-size/geometry detection more
+        # often. Since scoring this candidate already fit real grid lines
+        # inside it (info["xs"]/["ys"]), snap the box to *that* boundary -
+        # the same precision as a pixel-perfect manual selection.
+        if info is not None:
+            xs, ys = info["xs"], info["ys"]
+            # A small margin here, not zero: cropping to the *exact* line
+            # boundary put the outer grid lines right on the crop's edge
+            # pixel, where Sobel has no neighboring pixels to compute a
+            # gradient from - so the downstream re-detection (which the OCR
+            # pipeline runs again on this final crop) would then fail to
+            # re-find the very boundary this step just measured. A few
+            # pixels of margin keeps the crop essentially as tight as a
+            # hand-dragged manual snip while leaving edge detection room to
+            # work.
+            cell_w_est = (float(xs[-1]) - float(xs[0])) / max(1, len(xs) - 1)
+            cell_h_est = (float(ys[-1]) - float(ys[0])) / max(1, len(ys) - 1)
+            mgn_x = max(6.0, cell_w_est * 0.08)
+            mgn_y = max(6.0, cell_h_est * 0.08)
+            rx0, ry0 = float(xs[0]) - mgn_x, float(ys[0]) - mgn_y
+            rx1, ry1 = float(xs[-1]) + mgn_x, float(ys[-1]) + mgn_y
+            x = int(round(x + rx0))
+            y = int(round(y + ry0))
+            w = int(round(rx1 - rx0))
+            h = int(round(ry1 - ry0))
 
         # Make the returned rectangle square around its center.
         side = min(w, h)
@@ -764,23 +959,10 @@ def auto_detect_board(screen_bgr: np.ndarray, collect_debug: bool = False):
         x = max(0, min(screen_w - side, x))
         y = max(0, min(screen_h - side, y))
         result = (int(x), int(y), int(side), int(side))
-        return (result, candidates) if collect_debug else result
+        debug_out = [c[:5] for c in candidates]
+        return (result, debug_out) if collect_debug else result
     except Exception:
         return (None, []) if collect_debug else None
-
-
-def _cell_bounds(board_bgr: np.ndarray, rows: int, cols: int) -> Tuple[np.ndarray, np.ndarray]:
-    """Returns actual x/y cell boundaries, with a safe equal-grid fallback."""
-    if rows == cols:
-        geometry = detect_grid_geometry(board_bgr, rows)
-        if geometry is not None:
-            return geometry
-
-    h, w = board_bgr.shape[:2]
-    return (
-        np.linspace(0, w, cols + 1, dtype=np.float32),
-        np.linspace(0, h, rows + 1, dtype=np.float32),
-    )
 
 
 def _wall_sides(
@@ -1065,7 +1247,7 @@ class ZipApp:
 
         self.grid_size_var = tk.IntVar(value=6)
         self.auto_size_var = tk.BooleanVar(value=True)
-        self.speed_var = tk.DoubleVar(value=0.03)
+        self.speed_var = tk.DoubleVar(value=0.10)
         self.solution_path: Optional[List[Tuple[int, int]]] = None
         self.screen_coords: Dict[Tuple[int, int], Tuple[int, int]] = {}
         self.reader = None
@@ -1099,14 +1281,14 @@ class ZipApp:
         tk.Label(settings_frame, text="Grid Size (N x N):", font=("Helvetica", 9)).grid(row=0, column=0, sticky="w")
         size_btn_frame = tk.Frame(settings_frame)
         size_btn_frame.grid(row=0, column=1, padx=6, sticky="w")
-        # The game only ever uses 6x6/8x8/10x10/12x12 (Easy/Medium/Hard/Expert)
-        # - a free 4-12 spinbox meant clicking through several wrong sizes to
-        # reach the one you actually wanted. These are direct one-click presets.
+        # Full 4x4-12x12 range as direct one-click presets (matches the
+        # detect_grid_size(min_n=4, max_n=12) range used elsewhere), so any
+        # board size the detector can recognize can also be picked manually.
         self.size_buttons: Dict[int, tk.Button] = {}
-        for size in (6, 8, 10, 12):
+        for size in range(4, 13):
             b = tk.Button(
-                size_btn_frame, text=f"{size}x{size}", width=5,
-                font=("Helvetica", 9, "bold"),
+                size_btn_frame, text=f"{size}x{size}", width=4,
+                font=("Helvetica", 8, "bold"),
                 command=lambda s=size: self._set_manual_size(s)
             )
             b.pack(side=tk.LEFT, padx=1)
@@ -1118,12 +1300,15 @@ class ZipApp:
         )
         chk_auto_size.grid(row=1, column=0, columnspan=2, sticky="w")
 
-        tk.Label(settings_frame, text="Draw Speed (sec/step):", font=("Helvetica", 9)).grid(row=0, column=2, sticky="w", padx=(10, 0))
+        # Own row so it stays visible regardless of how many size-preset
+        # buttons are on row 0 (the 4-12 range no longer leaves guaranteed
+        # room to its right at every window width).
+        tk.Label(settings_frame, text="Draw Speed (sec/step):", font=("Helvetica", 9)).grid(row=2, column=0, sticky="w", pady=(4, 0))
         spin_speed = tk.Spinbox(
             settings_frame, from_=0.02, to=0.15, increment=0.005, width=6,
             textvariable=self.speed_var, font=("Helvetica", 9)
         )
-        spin_speed.grid(row=0, column=3, padx=6)
+        spin_speed.grid(row=2, column=1, padx=6, pady=(4, 0), sticky="w")
 
         # Fast Solve button: scans, OCRs and solves immediately, no extra waiting
         btn_auto_all = tk.Button(
@@ -1265,7 +1450,7 @@ class ZipApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _set_manual_size(self, size: int) -> None:
-        """Wired to the 6/8/10/12 preset buttons. Picking one is an explicit
+        """Wired to the 4x4-12x12 preset buttons. Picking one is an explicit
         override, so it also turns off Auto-detect size - otherwise the next
         scan would silently re-detect a different N and your click would look
         like it did nothing."""
@@ -1413,6 +1598,28 @@ class ZipApp:
                 screen_bgr = cv2.cvtColor(np.array(screenshot), cv2.COLOR_RGB2BGR)
                 board_box, all_candidates = auto_detect_board(screen_bgr, collect_debug=True)
 
+                # Read the size straight off the page's own "Hard 6x6" /
+                # "Medium 8x8" label, then redo detection with that N
+                # confirmed rather than guessed. Guessing N from grid-line
+                # peak counts is fundamentally ambiguous whenever even one
+                # real boundary line is too faint to register (an 8x8 board
+                # missing one line's peak is pixel-for-pixel close to a real
+                # 7x7 board) - and critically, the FIRST pass's board_box was
+                # tightened to whatever (possibly wrong) N it guessed, so if
+                # that guess was off, the crop itself is the wrong size and
+                # needs to be redone, not just relabeled.
+                size_hint = None
+                if board_box and self.auto_size_var.get():
+                    if self.reader is None:
+                        self._ensure_reader_loaded()
+                    size_hint = read_size_from_label(screen_bgr, board_box, self.reader)
+                    if size_hint:
+                        board_box2, all_candidates2 = auto_detect_board(
+                            screen_bgr, collect_debug=True, known_n=size_hint
+                        )
+                        if board_box2:
+                            board_box, all_candidates = board_box2, all_candidates2
+
                 # Debug dump: full screen with EVERY considered candidate box
                 # drawn (not just the winner), color-coded by why it did or
                 # didn't pass, plus the winner (or "not found") marked clearly.
@@ -1427,6 +1634,9 @@ class ZipApp:
                 if board_box:
                     bx, by, bw, bh = board_box
                     cv2.rectangle(debug_full, (bx, by), (bx + bw, by + bh), (0, 255, 0), 3)
+                    if size_hint:
+                        cv2.putText(debug_full, f"label says {size_hint}x{size_hint}", (bx, by - 8),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
                 else:
                     cv2.putText(debug_full, f"NO BOARD DETECTED ({len(all_candidates)} candidates tried)",
                                 (40, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (0, 0, 255), 3)
@@ -1441,7 +1651,10 @@ class ZipApp:
                         self.lbl_status.config(
                             text=f"Status: Board auto-detected at ({x},{y}, {w}x{h}). Running OCR...", fg="green"
                         )
-                        self.run_pipeline(cropped, offset_x=x, offset_y=y, auto_play_after=True)
+                        self.run_pipeline(
+                            cropped, offset_x=x, offset_y=y,
+                            auto_play_after=True, size_hint=size_hint
+                        )
                     else:
                         # Fast Solve must never launch a second capture/snipping flow.
                         # Manual Snip remains available as a separate button.
@@ -1484,12 +1697,18 @@ class ZipApp:
         # no separate "Auto-Play on Screen" click needed afterwards.
         self.run_pipeline(screenshot, offset_x=x1, offset_y=y1, auto_play_after=True)
 
-    def run_pipeline(self, pil_img: Image.Image, offset_x: int, offset_y: int, auto_play_after: bool = False):
+    def run_pipeline(
+        self, pil_img: Image.Image, offset_x: int, offset_y: int,
+        auto_play_after: bool = False, size_hint: Optional[int] = None
+    ):
         threading.Thread(
-            target=self._async_ocr, args=(pil_img, offset_x, offset_y, auto_play_after), daemon=True
+            target=self._async_ocr, args=(pil_img, offset_x, offset_y, auto_play_after, size_hint), daemon=True
         ).start()
 
-    def _async_ocr(self, pil_img: Image.Image, offset_x: int, offset_y: int, auto_play_after: bool = False):
+    def _async_ocr(
+        self, pil_img: Image.Image, offset_x: int, offset_y: int,
+        auto_play_after: bool = False, size_hint: Optional[int] = None
+    ):
         try:
             if self.reader is None:
                 self.root.after(0, lambda: self.lbl_status.config(text="Status: Loading OCR engine...", fg="blue"))
@@ -1498,8 +1717,30 @@ class ZipApp:
             img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
             h, w, _ = img.shape
 
+            # size_hint comes from reading the page's own "Hard 8x8" label
+            # (Fast Solve only) - it's ground truth, not a guess, so it wins
+            # over grid-line counting outright. Counting is used only as a
+            # fallback when no label was readable.
+            #
+            # allow_one_missing relaxes the geometry fit to tolerate one real
+            # boundary line being too faint to register as a pixel peak
+            # (filling it in from the fitted step/phase model instead of
+            # failing the whole board over it) - safe only when N is truly
+            # known rather than guessed. A user-picked size preset button is
+            # just as authoritative as the label OCR for this purpose (more
+            # so, actually - it's a direct human confirmation), so both
+            # count; a live grid-line-count guess does not, since relaxing
+            # there just trades a clean failure for a wrong-size false
+            # positive (this is exactly how an 8x8 board with one faint line
+            # was getting silently misread as 7x7).
             n = self.grid_size_var.get()
-            if self.auto_size_var.get():
+            allow_one_missing = False
+            if size_hint:
+                n = size_hint
+                allow_one_missing = True
+            elif not self.auto_size_var.get():
+                allow_one_missing = True
+            elif self.auto_size_var.get():
                 detected_n = detect_grid_size(img, min_n=4, max_n=12)
                 if detected_n:
                     n = detected_n
@@ -1507,7 +1748,7 @@ class ZipApp:
             # Use the actual detected grid geometry for both OCR assignment and
             # mouse coordinates. The previous equal-pixel assumption caused
             # cumulative drift on larger boards.
-            xs, ys = _cell_bounds(img, n, n)
+            xs, ys = _cell_bounds(img, n, n, allow_one_missing=allow_one_missing)
 
             self.last_board_bgr = img  # kept for the "Re-scan Walls" button
             # Unannotated crop, saved before any overlay is drawn on top of
